@@ -12,6 +12,7 @@
 @import CoreMedia;
 @import CoreImage;
 @import QuartzCore;
+@import Vision;
 
 static const uint8_t kSourcePixelBlue = 255;
 static const uint8_t kSourcePixelGreen = 0;
@@ -43,6 +44,7 @@ static void fauxInstallForwardingNet(Class cls);
 static IMP fauxNSObjectInit;
 static IMP fauxOriginalInputInit;
 static IMP fauxOriginalInputPorts;
+static IMP fauxOriginalInputDevice;
 static IMP fauxOriginalPreviewSetSession;
 static IMP fauxOriginalPreviewSetSessionNoConn;
 static IMP fauxOriginalPreviewInitWithSession;
@@ -99,9 +101,13 @@ static os_log_t fauxSessionLog(void) {
 // MARK: - Fake metadata object (machine-readable code)
 
 static const void *kMetadataStringKey = &kMetadataStringKey;
+static const void *kMetadataTypeKey = &kMetadataTypeKey;
 
 static NSString *fauxMetadataStringValue(id self, SEL _cmd) { return objc_getAssociatedObject(self, kMetadataStringKey); }
-static AVMetadataObjectType fauxMetadataType(id self, SEL _cmd) { return AVMetadataObjectTypeQRCode; }
+static AVMetadataObjectType fauxMetadataType(id self, SEL _cmd) {
+    AVMetadataObjectType type = objc_getAssociatedObject(self, kMetadataTypeKey);
+    return type ?: AVMetadataObjectTypeQRCode;
+}
 static CGRect fauxMetadataBounds(id self, SEL _cmd) { return CGRectMake(0.25, 0.25, 0.5, 0.5); }
 static NSArray *fauxMetadataCorners(id self, SEL _cmd) {
     return @[ @{@"X": @0.25, @"Y": @0.25}, @{@"X": @0.75, @"Y": @0.25}, @{@"X": @0.75, @"Y": @0.75}, @{@"X": @0.25, @"Y": @0.75} ];
@@ -135,11 +141,12 @@ static Class fauxMetadataObjectClass(void) {
     return metadataClass;
 }
 
-static id fauxMakeMetadataObject(NSString *string) {
+static id fauxMakeMetadataObject(NSString *string, AVMetadataObjectType type) {
     Class metadataClass = fauxMetadataObjectClass();
     if (!metadataClass) return nil;
     id object = class_createInstance(metadataClass, 0);
     objc_setAssociatedObject(object, kMetadataStringKey, string, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(object, kMetadataTypeKey, type, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return object;
 }
 
@@ -151,6 +158,117 @@ static CIDetector *fauxQRDetector(void) {
                                       options:@{ CIDetectorAccuracy: CIDetectorAccuracyLow }];
     });
     return detector;
+}
+
+// Map a Vision symbology to the AVMetadataObjectType apps key their scanners on.
+static AVMetadataObjectType fauxTypeForSymbology(VNBarcodeSymbology symbology) {
+    static NSDictionary<VNBarcodeSymbology, AVMetadataObjectType> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableDictionary *m = [NSMutableDictionary dictionary];
+        m[VNBarcodeSymbologyQR] = AVMetadataObjectTypeQRCode;
+        m[VNBarcodeSymbologyCode128] = AVMetadataObjectTypeCode128Code;
+        m[VNBarcodeSymbologyCode39] = AVMetadataObjectTypeCode39Code;
+        m[VNBarcodeSymbologyCode39Checksum] = AVMetadataObjectTypeCode39Mod43Code;
+        m[VNBarcodeSymbologyCode39FullASCII] = AVMetadataObjectTypeCode39Code;
+        m[VNBarcodeSymbologyCode39FullASCIIChecksum] = AVMetadataObjectTypeCode39Mod43Code;
+        m[VNBarcodeSymbologyCode93] = AVMetadataObjectTypeCode93Code;
+        m[VNBarcodeSymbologyCode93i] = AVMetadataObjectTypeCode93Code;
+        m[VNBarcodeSymbologyEAN13] = AVMetadataObjectTypeEAN13Code;
+        m[VNBarcodeSymbologyEAN8] = AVMetadataObjectTypeEAN8Code;
+        m[VNBarcodeSymbologyUPCE] = AVMetadataObjectTypeUPCECode;
+        m[VNBarcodeSymbologyPDF417] = AVMetadataObjectTypePDF417Code;
+        m[VNBarcodeSymbologyAztec] = AVMetadataObjectTypeAztecCode;
+        m[VNBarcodeSymbologyDataMatrix] = AVMetadataObjectTypeDataMatrixCode;
+        m[VNBarcodeSymbologyITF14] = AVMetadataObjectTypeITF14Code;
+        m[VNBarcodeSymbologyI2of5] = AVMetadataObjectTypeInterleaved2of5Code;
+        m[VNBarcodeSymbologyI2of5Checksum] = AVMetadataObjectTypeInterleaved2of5Code;
+        if (@available(iOS 15.0, *)) {
+            m[VNBarcodeSymbologyCodabar] = AVMetadataObjectTypeCodabarCode;
+            m[VNBarcodeSymbologyGS1DataBar] = AVMetadataObjectTypeGS1DataBarCode;
+            m[VNBarcodeSymbologyGS1DataBarExpanded] = AVMetadataObjectTypeGS1DataBarExpandedCode;
+            m[VNBarcodeSymbologyGS1DataBarLimited] = AVMetadataObjectTypeGS1DataBarLimitedCode;
+            m[VNBarcodeSymbologyMicroQR] = AVMetadataObjectTypeMicroQRCode;
+            m[VNBarcodeSymbologyMicroPDF417] = AVMetadataObjectTypeMicroPDF417Code;
+        }
+        map = m;
+    });
+    return map[symbology];
+}
+
+// Detect machine-readable codes in the frame. Vision's VNDetectBarcodesRequest
+// covers 1D + 2D symbologies (CODE128, EAN, UPC, QR, …), unlike CoreImage's
+// CIDetector which is QR-only — that gap meant 1D barcodes rendered in the
+// preview but never produced metadata, so scanner apps never fired. Returns
+// FauxMetadataMachineReadableCodeObject instances; falls back to the legacy
+// QR-only CIDetector if Vision fails.
+static NSArray *fauxObservationsToMetadataObjects(NSArray *results, NSMutableArray *objects) {
+    for (VNBarcodeObservation *observation in results) {
+        NSString *payload = observation.payloadStringValue;
+        if (payload.length == 0) continue;
+        AVMetadataObjectType type = fauxTypeForSymbology(observation.symbology);
+        if (!type) continue;
+        id object = fauxMakeMetadataObject(payload, type);
+        if (object) [objects addObject:object];
+    }
+    return objects;
+}
+
+static NSArray *fauxDetectMetadataObjects(CVPixelBufferRef buffer) {
+    NSMutableArray *objects = [NSMutableArray array];
+    static int diagnosticCalls = 0;
+    BOOL diagnose = diagnosticCalls < 5;
+    if (diagnose) diagnosticCalls++;
+    // The pump queue thread never drains an autorelease pool, so per-frame Vision
+    // handlers/contexts pile up and the simulator soon fails with "Could not
+    // create inference context" — pool every pass.
+    @autoreleasepool {
+        VNImageRequestHandler *handler =
+            [[VNImageRequestHandler alloc] initWithCVPixelBuffer:buffer options:@{}];
+        // Modern (ML-based) detector first: full symbology coverage. On most
+        // simulators it can NEVER create an inference context, so once it fails
+        // stop paying for the attempt on every pass and go straight to rev1.
+        static BOOL defaultDetectorBroken = NO;
+        if (!defaultDetectorBroken) {
+            VNDetectBarcodesRequest *request = [[VNDetectBarcodesRequest alloc] init];
+            NSError *error = nil;
+            BOOL performed = [handler performRequests:@[request] error:&error];
+            if (performed && request.results.count > 0) {
+                if (diagnose) os_log(fauxSessionLog(), "Vision detected %lu code(s)",
+                                     (unsigned long)request.results.count);
+                return fauxObservationsToMetadataObjects(request.results, objects);
+            }
+            if (!performed) {
+                defaultDetectorBroken = YES;
+                os_log(fauxSessionLog(), "Vision (default) failed: %{public}@ — using rev1 (CPU) from now on",
+                       error.localizedDescription);
+            }
+        }
+        // Revision 1 is the classic CPU detector — no ML inference context, so it
+        // keeps working when the simulator's ML stack can't allocate one.
+        VNDetectBarcodesRequest *cpuRequest = [[VNDetectBarcodesRequest alloc] init];
+        cpuRequest.revision = VNDetectBarcodesRequestRevision1;
+        NSError *error = nil;
+        if ([handler performRequests:@[cpuRequest] error:&error]) {
+            if (diagnose) os_log(fauxSessionLog(), "Vision rev1 detected %lu code(s)",
+                                 (unsigned long)cpuRequest.results.count);
+            if (cpuRequest.results.count > 0) {
+                return fauxObservationsToMetadataObjects(cpuRequest.results, objects);
+            }
+            return objects;
+        }
+        if (diagnose) {
+            os_log(fauxSessionLog(), "Vision rev1 failed (%{public}@); falling back to CIDetector QR",
+                   error.localizedDescription);
+        }
+        NSArray *features = [fauxQRDetector() featuresInImage:[CIImage imageWithCVPixelBuffer:buffer]];
+        for (CIQRCodeFeature *feature in features) {
+            if (feature.messageString.length == 0) continue;
+            id object = fauxMakeMetadataObject(feature.messageString, AVMetadataObjectTypeQRCode);
+            if (object) [objects addObject:object];
+        }
+    }
+    return objects;
 }
 
 @interface FauxMetadataTarget : NSObject
@@ -423,15 +541,8 @@ static id fauxMakePhoto(CVPixelBufferRef buffer, id resolvedSettings) {
     }
     CVPixelBufferRef buffer = [self copyLatestImageBuffer];
     if (!buffer) return;
-    NSArray *features = [fauxQRDetector() featuresInImage:[CIImage imageWithCVPixelBuffer:buffer]];
+    NSArray *objects = fauxDetectMetadataObjects(buffer);
     CVPixelBufferRelease(buffer);
-
-    NSMutableArray *objects = [NSMutableArray array];
-    for (CIQRCodeFeature *feature in features) {
-        if (feature.messageString.length == 0) continue;
-        id metadataObject = fauxMakeMetadataObject(feature.messageString);
-        if (metadataObject) [objects addObject:metadataObject];
-    }
     if (objects.count == 0) return;
     if (!_loggedMetadataDelivery) {
         _loggedMetadataDelivery = YES;
@@ -720,6 +831,10 @@ static id fauxConnectionNilObject(id self, SEL _cmd) { return nil; }
 static double fauxConnectionZeroDouble(id self, SEL _cmd) { return 0; }
 static long fauxConnectionZeroLong(id self, SEL _cmd) { return 0; }
 static NSString *fauxConnectionDescription(id self, SEL _cmd) { return @"<FauxCaptureConnection>"; }
+// mediaType is a REAL inherited method (reads a zeroed ivar on our synthetic
+// instance -> crash), and it is walked by -[AVCaptureSession _updateHardwareCost]
+// during session configuration, so give it a valid media type.
+static NSString *fauxConnectionMediaType(id self, SEL _cmd) { return AVMediaTypeVideo; }
 static void fauxConnectionSetLong(id self, SEL _cmd, long v) { }
 static void fauxConnectionSetDouble(id self, SEL _cmd, double v) { }
 static void fauxConnectionSetBool(id self, SEL _cmd, BOOL v) { }
@@ -776,6 +891,7 @@ static Class fauxConnectionClass(void) {
         class_addMethod(connectionClass, @selector(output), (IMP)fauxConnectionNilObject, "@@:");
         class_addMethod(connectionClass, @selector(videoPreviewLayer), (IMP)fauxConnectionVideoPreviewLayer, "@@:");
         class_addMethod(connectionClass, @selector(description), (IMP)fauxConnectionDescription, "@@:");
+        class_addMethod(connectionClass, @selector(mediaType), (IMP)fauxConnectionMediaType, "@@:");
         objc_registerClassPair(connectionClass);
         fauxInstallForwardingNet(connectionClass);
     });
@@ -894,7 +1010,14 @@ static NSArray *fauxMetadataAvailableTypes(id self, SEL _cmd) {
             AVMetadataObjectTypePDF417Code, AVMetadataObjectTypeUPCECode, AVMetadataObjectTypeCode39Code,
             AVMetadataObjectTypeCode93Code, AVMetadataObjectTypeCode128Code, AVMetadataObjectTypeCode39Mod43Code,
             AVMetadataObjectTypeAztecCode, AVMetadataObjectTypeITF14Code, AVMetadataObjectTypeDataMatrixCode,
-            AVMetadataObjectTypeInterleaved2of5Code
+            AVMetadataObjectTypeInterleaved2of5Code,
+            // iOS 15.4+ additions. Apps such as vision-camera validate their requested codeTypes
+            // against this list, so advertising every type avoids spurious "codeType X is not
+            // supported by the Code Scanner" errors (e.g. codabar). All are >= iOS 15.4, well below
+            // FauxCam's supported runtime, so they are always present (never nil in the literal).
+            AVMetadataObjectTypeCodabarCode, AVMetadataObjectTypeGS1DataBarCode,
+            AVMetadataObjectTypeGS1DataBarExpandedCode, AVMetadataObjectTypeGS1DataBarLimitedCode,
+            AVMetadataObjectTypeMicroQRCode, AVMetadataObjectTypeMicroPDF417Code
         ];
         NSMutableArray *valid = [NSMutableArray array];
         for (AVMetadataObjectType type in candidates) {
@@ -961,6 +1084,17 @@ static id fauxInputPorts(id self, SEL _cmd) {
     if (fauxInputIsFake(self)) return @[];
     if (fauxOriginalInputPorts) return ((id (*)(id, SEL))fauxOriginalInputPorts)(self, _cmd);
     return @[];
+}
+
+/// A fake AVCaptureDeviceInput was allocated via NSObject.init (no real designated init), so its
+/// internal device ivar is garbage. The real `-device` getter dereferences it and crashes
+/// (EXC_BAD_ACCESS) — e.g. vision-camera's CameraSession.configureOrientation reads
+/// `videoDeviceInput.device`. Return the fake AVCaptureDevice we stashed at init time instead.
+static id fauxInputDevice(id self, SEL _cmd) {
+    id device = objc_getAssociatedObject(self, kFakeInputDeviceKey);
+    if (device) return device;
+    if (fauxOriginalInputDevice) return ((id (*)(id, SEL))fauxOriginalInputDevice)(self, _cmd);
+    return nil;
 }
 
 // Synthetic session graph bookkeeping so apps that read session.inputs/.outputs (a common
@@ -1169,6 +1303,17 @@ static BOOL fauxSessionCanAddOutput(id self, SEL _cmd, id output) { return YES; 
 static BOOL fauxSessionCanAddConnection(id self, SEL _cmd, id connection) { return YES; }
 static void fauxSessionVoidNoArg(id self, SEL _cmd) { }
 
+// Some apps (e.g. react-native-vision-camera) commit their session through a path that reaches the
+// private -[AVCaptureSession _buildAndRunGraph:] instead of the public commit/startRunning we already
+// no-op. On the simulator that drives FigCaptureSessionSimulator, which has no real capture hardware
+// and signals err=-12782 -> AVCaptureSessionRuntimeError (-11800). That runtime error makes the app
+// abort configuration BEFORE it calls startRunning, so our frame pump (which starts in startRunning)
+// never runs and the preview stays black. Neutralise the private graph build: the faux pump overlays
+// frames on the preview layer itself and doesn't need the real graph.
+static void fauxSessionBuildAndRunGraph(id self, SEL _cmd, BOOL skipConfig) {
+    os_log(fauxSessionLog(), "buildAndRunGraph suppressed skipConfig=%d", skipConfig);
+}
+
 static void fauxSessionAddConnection(id self, SEL _cmd, id connection) {
     // Real connections don't exist on the simulator; the faux pump already fans out. If the
     // connection carries a preview layer (NoConnections preview path), register it.
@@ -1224,6 +1369,8 @@ static void fauxInstallSessionClass(Class sessionClass) {
     fauxReplaceInstanceMethod(sessionClass, @selector(canAddConnection:), (IMP)fauxSessionCanAddConnection, "B@:@");
     fauxReplaceInstanceMethod(sessionClass, @selector(startRunning), (IMP)fauxSessionStartRunning, "v@:");
     fauxReplaceInstanceMethod(sessionClass, @selector(stopRunning), (IMP)fauxSessionStopRunning, "v@:");
+    // Private graph-build path used by some apps (vision-camera). See fauxSessionBuildAndRunGraph.
+    fauxReplaceInstanceMethod(sessionClass, @selector(_buildAndRunGraph:), (IMP)fauxSessionBuildAndRunGraph, "v@:B");
     fauxReplaceInstanceMethod(sessionClass, @selector(canAddInput:), (IMP)fauxSessionCanAddInput, "B@:@");
     fauxReplaceInstanceMethod(sessionClass, @selector(canAddOutput:), (IMP)fauxSessionCanAddOutput, "B@:@");
     fauxReplaceInstanceMethod(sessionClass, @selector(beginConfiguration), (IMP)fauxSessionVoidNoArg, "v@:");
@@ -1255,6 +1402,7 @@ void FauxInstallCaptureSession(void) {
         if (inputClass) {
             fauxOriginalInputInit = fauxReplaceInstanceMethod(inputClass, @selector(initWithDevice:error:), (IMP)fauxInputInitWithDevice, "@@:@^@");
             fauxOriginalInputPorts = fauxReplaceInstanceMethod(inputClass, @selector(ports), (IMP)fauxInputPorts, "@@:");
+            fauxOriginalInputDevice = fauxReplaceInstanceMethod(inputClass, @selector(device), (IMP)fauxInputDevice, "@@:");
         }
         Class outputClass = objc_getClass("AVCaptureVideoDataOutput");
         if (outputClass) {

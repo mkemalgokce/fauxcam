@@ -100,6 +100,16 @@ static BOOL fauxFormatBoolNo(id self, SEL _cmd) { return NO; }
 static float fauxFormatFloatFOV(id self, SEL _cmd) { return 60.0f; }
 static CGFloat fauxFormatZoomOne(id self, SEL _cmd) { return 1.0; }
 static long fauxFormatAutoFocusSystem(id self, SEL _cmd) { return 0; }
+// supportedMaxPhotoDimensions is a REAL inherited method on AVCaptureDeviceFormat,
+// so the runtime calls the superclass IMP (which reads a null ivar on our synthetic
+// instance -> EXC_BAD_ACCESS) instead of the forwarding net. Clients such as
+// react-native-vision-camera read it to derive photo dimensions, so return a single
+// entry matching the configured frame size.
+static id fauxFormatSupportedMaxPhotoDimensions(id self, SEL _cmd) {
+    CMVideoDimensions dims = { faux_config_width(), faux_config_height() };
+    NSValue *value = [NSValue valueWithBytes:&dims objCType:@encode(CMVideoDimensions)];
+    return @[value];
+}
 
 // Benign forwarding net for fake AV subclasses: any selector with no IMP anywhere returns nil/zero
 // instead of crashing.
@@ -135,6 +145,7 @@ static id fauxSharedFormat(void) {
             class_addMethod(formatClass, @selector(isVideoHDRSupported), (IMP)fauxFormatBoolNo, "B@:");
             class_addMethod(formatClass, @selector(isHighestPhotoQualitySupported), (IMP)fauxFormatBoolNo, "B@:");
             class_addMethod(formatClass, @selector(autoFocusSystem), (IMP)fauxFormatAutoFocusSystem, "q@:");
+            class_addMethod(formatClass, @selector(supportedMaxPhotoDimensions), (IMP)fauxFormatSupportedMaxPhotoDimensions, "@@:");
             objc_registerClassPair(formatClass);
             fauxAVInstallNet(formatClass);
         }
@@ -176,6 +187,22 @@ static void fauxDeviceSetBoolNoop(id self, SEL _cmd, BOOL v) { }
 static id fauxDeviceEmptyArray(id self, SEL _cmd) { return @[]; }
 static CGPoint fauxDevicePointCenter(id self, SEL _cmd) { return CGPointMake(0.5, 0.5); }
 static void fauxDeviceSetPoint(id self, SEL _cmd, CGPoint p) { }
+
+// Completion-handler configuration setters. On a real device these apply a hardware change and
+// invoke the handler with the sync time once it lands; the real impls also throw
+// NSInvalidArgumentException ("Not supported - use -is…ModeSupported:") on the fake (zeroed) device.
+// Camera frameworks (vision-camera) call these during device setup (e.g. resetting exposure bias),
+// so override them as no-ops. Invoke the handler (if any) with kCMTimeInvalid so callers that await
+// it don't stall. The block arg is encoded "@?".
+static void fauxDeviceSetFloatCompletion(id self, SEL _cmd, float value, void (^handler)(CMTime)) {
+    if (handler) handler(kCMTimeInvalid);
+}
+static void fauxDeviceSetExposureCustomCompletion(id self, SEL _cmd, CMTime duration, float iso, void (^handler)(CMTime)) {
+    if (handler) handler(kCMTimeInvalid);
+}
+static void fauxDeviceSetWhiteBalanceGainsCompletion(id self, SEL _cmd, AVCaptureWhiteBalanceGains gains, void (^handler)(CMTime)) {
+    if (handler) handler(kCMTimeInvalid);
+}
 
 static void fauxAddDeviceConfigMethods(Class deviceClass) {
     NSString *cmTimeGet = [NSString stringWithFormat:@"%s@:", @encode(CMTime)];
@@ -245,6 +272,14 @@ static void fauxAddDeviceConfigMethods(Class deviceClass) {
     class_addMethod(deviceClass, @selector(isAdjustingFocus), (IMP)fauxDeviceBoolNo, "B@:");
     class_addMethod(deviceClass, @selector(isAdjustingExposure), (IMP)fauxDeviceBoolNo, "B@:");
     class_addMethod(deviceClass, @selector(isAdjustingWhiteBalance), (IMP)fauxDeviceBoolNo, "B@:");
+    // Completion-handler configuration setters (throw "Not supported" on the fake device otherwise).
+    NSString *floatCompletion = [NSString stringWithFormat:@"v@:f@?"];
+    NSString *exposureCustom = [NSString stringWithFormat:@"v@:%sf@?", @encode(CMTime)];
+    NSString *wbGainsCompletion = [NSString stringWithFormat:@"v@:%s@?", @encode(AVCaptureWhiteBalanceGains)];
+    class_addMethod(deviceClass, @selector(setExposureTargetBias:completionHandler:), (IMP)fauxDeviceSetFloatCompletion, floatCompletion.UTF8String);
+    class_addMethod(deviceClass, @selector(setFocusModeLockedWithLensPosition:completionHandler:), (IMP)fauxDeviceSetFloatCompletion, floatCompletion.UTF8String);
+    class_addMethod(deviceClass, @selector(setExposureModeCustomWithDuration:ISO:completionHandler:), (IMP)fauxDeviceSetExposureCustomCompletion, exposureCustom.UTF8String);
+    class_addMethod(deviceClass, @selector(setWhiteBalanceModeLockedWithDeviceWhiteBalanceGains:completionHandler:), (IMP)fauxDeviceSetWhiteBalanceGainsCompletion, wbGainsCompletion.UTF8String);
 }
 
 // MARK: - Fake device construction
