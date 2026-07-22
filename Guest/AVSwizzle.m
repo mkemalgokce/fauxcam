@@ -27,6 +27,9 @@ static IMP fauxOriginalDevices;
 static IMP fauxOriginalDevicesWithMediaType;
 static IMP fauxOriginalAuthorizationStatus;
 static IMP fauxOriginalRequestAccess;
+static IMP fauxOriginalSystemPreferredCamera;
+static IMP fauxOriginalUserPreferredCamera;
+static IMP fauxOriginalSetUserPreferredCamera;
 
 static os_log_t fauxLog(void) {
     static os_log_t log;
@@ -79,7 +82,7 @@ static CMVideoFormatDescriptionRef fauxSharedFormatDescription(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         OSStatus status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
-                                                         kCMVideoCodecType_422YpCbCr8,
+                                                         kCVPixelFormatType_32BGRA,
                                                          faux_config_width(), faux_config_height(), NULL, &formatDescription);
         if (status != noErr) {
             os_log_error(fauxLog(), "format description create failed status=%d", (int)status);
@@ -121,6 +124,48 @@ static void fauxAVInstallNet(Class cls) {
     class_addMethod(cls, @selector(forwardInvocation:), (IMP)fauxAVFwdInvoke, "v@:@");
 }
 
+// MARK: - Fake frame-rate range
+// FIX: WebKit getUserMedia rejects formats when max frame rate is 0 (empty ranges).
+
+static int32_t fauxConfiguredFramesPerSecond(void) {
+    int32_t framesPerSecond = faux_config_fps();
+    return framesPerSecond > 0 ? framesPerSecond : 30;
+}
+
+static Float64 fauxFrameRateRangeMinRate(id self, SEL _cmd) { return 1.0; }
+static Float64 fauxFrameRateRangeMaxRate(id self, SEL _cmd) { return (Float64)fauxConfiguredFramesPerSecond(); }
+static CMTime fauxFrameRateRangeMinDuration(id self, SEL _cmd) {
+    return CMTimeMake(1, fauxConfiguredFramesPerSecond());
+}
+static CMTime fauxFrameRateRangeMaxDuration(id self, SEL _cmd) { return CMTimeMake(1, 1); }
+
+static id fauxSharedFrameRateRange(void) {
+    static id range;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class superClass = objc_getClass("AVFrameRateRange");
+        if (!superClass) return;
+        Class rangeClass = objc_getClass("FauxFrameRateRange");
+        if (!rangeClass) {
+            rangeClass = objc_allocateClassPair(superClass, "FauxFrameRateRange", 0);
+            if (!rangeClass) return;
+            class_addMethod(rangeClass, @selector(minFrameRate), (IMP)fauxFrameRateRangeMinRate, "d@:");
+            class_addMethod(rangeClass, @selector(maxFrameRate), (IMP)fauxFrameRateRangeMaxRate, "d@:");
+            class_addMethod(rangeClass, @selector(minFrameDuration), (IMP)fauxFrameRateRangeMinDuration, "{?=qiIq}@:");
+            class_addMethod(rangeClass, @selector(maxFrameDuration), (IMP)fauxFrameRateRangeMaxDuration, "{?=qiIq}@:");
+            objc_registerClassPair(rangeClass);
+            fauxAVInstallNet(rangeClass);
+        }
+        range = class_createInstance(rangeClass, 0);
+    });
+    return range;
+}
+
+static id fauxFormatVideoSupportedFrameRateRanges(id self, SEL _cmd) {
+    id range = fauxSharedFrameRateRange();
+    return range ? @[range] : @[];
+}
+
 static id fauxSharedFormat(void) {
     static id format;
     static dispatch_once_t once;
@@ -135,7 +180,7 @@ static id fauxSharedFormat(void) {
             class_addMethod(formatClass, @selector(mediaType), (IMP)fauxFormatMediaType, "@@:");
             class_addMethod(formatClass, @selector(description), (IMP)fauxFormatDescriptionText, "@@:");
             class_addMethod(formatClass, sel_registerName("figCaptureSourceVideoFormat"), (IMP)fauxFormatNullPointer, "^v@:");
-            class_addMethod(formatClass, @selector(videoSupportedFrameRateRanges), (IMP)fauxFormatEmptyArray, "@@:");
+            class_addMethod(formatClass, @selector(videoSupportedFrameRateRanges), (IMP)fauxFormatVideoSupportedFrameRateRanges, "@@:");
             class_addMethod(formatClass, @selector(supportedColorSpaces), (IMP)fauxFormatEmptyArray, "@@:");
             class_addMethod(formatClass, @selector(supportedDepthDataFormats), (IMP)fauxFormatEmptyArray, "@@:");
             class_addMethod(formatClass, @selector(videoFieldOfView), (IMP)fauxFormatFloatFOV, "f@:");
@@ -342,11 +387,18 @@ static IMP fauxOriginalDiscoveryFactory;
 
 static id fauxDiscoverySessionDevices(id self, SEL _cmd) {
     NSNumber *pos = objc_getAssociatedObject(self, kDiscoveryPositionKey);
-    if (!pos || pos.integerValue == kFauxPositionUnspecified) return fauxAllDevices();
-    fauxBuildDevices();
-    if (pos.integerValue == kFauxPositionFront) return fauxFrontDevice ? @[fauxFrontDevice] : @[];
-    if (pos.integerValue == kFauxPositionBack) return fauxBackDevice ? @[fauxBackDevice] : @[];
-    return fauxAllDevices();
+    NSArray *devices;
+    if (!pos || pos.integerValue == kFauxPositionUnspecified) {
+        devices = fauxAllDevices();
+    } else {
+        fauxBuildDevices();
+        if (pos.integerValue == kFauxPositionFront) devices = fauxFrontDevice ? @[fauxFrontDevice] : @[];
+        else if (pos.integerValue == kFauxPositionBack) devices = fauxBackDevice ? @[fauxBackDevice] : @[];
+        else devices = fauxAllDevices();
+    }
+    os_log(fauxLog(), "discoverySession.devices count=%lu position=%ld",
+           (unsigned long)devices.count, (long)(pos ? pos.integerValue : kFauxPositionUnspecified));
+    return devices;
 }
 
 // Honor the position filter passed to the discovery-session factory.
@@ -426,6 +478,21 @@ static void fauxRequestAccess(id self, SEL _cmd, NSString *mediaType, void (^han
     if (handler) dispatch_async(dispatch_get_main_queue(), ^{ handler(NO); });
 }
 
+static id fauxSystemPreferredCamera(id self, SEL _cmd) {
+    fauxBuildDevices();
+    os_log(fauxLog(), "systemPreferredCamera -> back");
+    return fauxBackDevice;
+}
+
+static id fauxUserPreferredCamera(id self, SEL _cmd) {
+    fauxBuildDevices();
+    return fauxBackDevice;
+}
+
+static void fauxSetUserPreferredCamera(id self, SEL _cmd, id device) {
+    (void)self; (void)_cmd; (void)device;
+}
+
 // MARK: - Installation
 
 static IMP fauxOriginalClassMethodImplementation(Class targetClass, SEL selector) {
@@ -482,6 +549,22 @@ static void fauxInstallDeviceClassSwizzle(void) {
     fauxReplaceClassMethod(deviceClass, @selector(requestAccessForMediaType:completionHandler:), (IMP)fauxRequestAccess, "v@:@@?");
     fauxOriginalDeviceWithUniqueID = fauxOriginalClassMethodImplementation(deviceClass, @selector(deviceWithUniqueID:));
     fauxReplaceClassMethod(deviceClass, @selector(deviceWithUniqueID:), (IMP)fauxDeviceWithUniqueID, "@@:@");
+
+    SEL systemPreferredSelector = sel_registerName("systemPreferredCamera");
+    SEL userPreferredSelector = sel_registerName("userPreferredCamera");
+    SEL setUserPreferredSelector = sel_registerName("setUserPreferredCamera:");
+    if (class_getClassMethod(deviceClass, systemPreferredSelector)) {
+        fauxOriginalSystemPreferredCamera = fauxOriginalClassMethodImplementation(deviceClass, systemPreferredSelector);
+        fauxReplaceClassMethod(deviceClass, systemPreferredSelector, (IMP)fauxSystemPreferredCamera, "@@:");
+    }
+    if (class_getClassMethod(deviceClass, userPreferredSelector)) {
+        fauxOriginalUserPreferredCamera = fauxOriginalClassMethodImplementation(deviceClass, userPreferredSelector);
+        fauxReplaceClassMethod(deviceClass, userPreferredSelector, (IMP)fauxUserPreferredCamera, "@@:");
+    }
+    if (class_getClassMethod(deviceClass, setUserPreferredSelector)) {
+        fauxOriginalSetUserPreferredCamera = fauxOriginalClassMethodImplementation(deviceClass, setUserPreferredSelector);
+        fauxReplaceClassMethod(deviceClass, setUserPreferredSelector, (IMP)fauxSetUserPreferredCamera, "v@:@");
+    }
 }
 
 // Success-gated so the dyld add-image retry can install once AVFoundation loads (lazy in

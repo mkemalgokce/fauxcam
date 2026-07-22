@@ -5,6 +5,9 @@ import Platform
 /// devices where OUR dylib is the injected value, never a user's own DYLD_INSERT_LIBRARIES.
 public struct SimEnvInjector: LaunchEnvInjecting {
     public static let dyldVariable = "DYLD_INSERT_LIBRARIES"
+    /// XPC services (WebKit WebContent/GPU) strip the `__XPC_` prefix into `DYLD_INSERT_LIBRARIES`.
+    /// Without this, MobileSafari enumerates cameras but getUserMedia stays black.
+    public static let xpcDyldVariable = "__XPC_DYLD_INSERT_LIBRARIES"
     static let widthVar = "FAUXCAM_WIDTH", heightVar = "FAUXCAM_HEIGHT", fpsVar = "FAUXCAM_FPS"
     private let runner: any ProcessRunning
     private let xcrun = "/usr/bin/xcrun"
@@ -14,8 +17,11 @@ public struct SimEnvInjector: LaunchEnvInjecting {
         var succeeded: [String] = []
         for udid in udids {
             let dyldSet = await setenv(udid, Self.dyldVariable, dylibPath)
+            let xpcDyldSet = await setenv(udid, Self.xpcDyldVariable, dylibPath)
             let sizeSet = await applySize(frameSize, udid: udid)
-            if dyldSet && sizeSet { succeeded.append(udid) }
+            if dyldSet && xpcDyldSet && sizeSet {
+                succeeded.append(udid)
+            }
         }
         return succeeded
     }
@@ -43,7 +49,9 @@ public struct SimEnvInjector: LaunchEnvInjecting {
     }
 
     private func unsetAll(onDevice udid: String) async {
-        for key in [Self.dyldVariable, Self.widthVar, Self.heightVar, Self.fpsVar] { await unsetenv(udid, key) }
+        for key in [Self.dyldVariable, Self.xpcDyldVariable, Self.widthVar, Self.heightVar, Self.fpsVar] {
+            await unsetenv(udid, key)
+        }
     }
     @discardableResult
     private func applySize(_ s: FrameSize, udid: String) async -> Bool {

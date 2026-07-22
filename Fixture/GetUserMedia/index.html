@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FauxCam getUserMedia probe</title>
+  <style>
+    body { font-family: -apple-system, sans-serif; margin: 16px; background: #111; color: #eee; }
+    video { width: 100%; max-width: 480px; background: #000; aspect-ratio: 3/4; object-fit: contain; }
+    #log { white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; margin-top: 12px; }
+    button { font-size: 16px; padding: 10px 16px; margin: 8px 8px 8px 0; }
+  </style>
+</head>
+<body>
+  <h1>FauxCam getUserMedia</h1>
+  <p>Serve via <code>Scripts/serve-getusermedia-fixture.sh</code> (HTTPS). Tap <strong>Allow</strong> on the camera prompt.</p>
+  <video id="preview" playsinline autoplay muted></video>
+  <div>
+    <button id="start">Start camera</button>
+    <button id="stop">Stop</button>
+  </div>
+  <div id="log"></div>
+  <script>
+    const logEl = document.getElementById('log');
+    const video = document.getElementById('preview');
+    let stream = null;
+    function log(line) {
+      logEl.textContent += line + '\n';
+      console.log(line);
+    }
+    async function start() {
+      try {
+        if (stream) return;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          log('ERROR: navigator.mediaDevices missing — open this page over HTTPS (see Scripts/serve-getusermedia-fixture.sh), not plain HTTP to a LAN IP');
+          return;
+        }
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        log('enumerateDevices: ' + devices.map(d => d.kind + ':' + (d.label || d.deviceId || '?')).join(', '));
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment' },
+          audio: false
+        });
+        video.srcObject = stream;
+        const track = stream.getVideoTracks()[0];
+        const settings = track.getSettings ? track.getSettings() : {};
+        log('track: ' + track.label + ' settings=' + JSON.stringify(settings));
+        requestAnimationFrame(function sample() {
+          if (!stream) return;
+          if (video.videoWidth > 0) {
+            log('video size: ' + video.videoWidth + 'x' + video.videoHeight);
+            return;
+          }
+          requestAnimationFrame(sample);
+        });
+      } catch (err) {
+        log('ERROR: ' + err.name + ' ' + err.message);
+      }
+    }
+    function stop() {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+        video.srcObject = null;
+        log('stopped');
+      }
+    }
+    document.getElementById('start').onclick = start;
+    document.getElementById('stop').onclick = stop;
+    log('ready — auto-starting');
+    start();
+  </script>
+</body>
+</html>

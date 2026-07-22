@@ -89,6 +89,14 @@ The panel is a **viewfinder card** that shows the exact frame each simulator rec
 
 The webcam source needs Mac camera access; the viewfinder requests it in-app and only streams once granted (the packaged app ships `NSCameraUsageDescription` and the camera entitlement).
 
+### Safari / `getUserMedia` (Simulator)
+
+- Serve the probe over **HTTPS** (`Scripts/serve-getusermedia-fixture.sh`). HTTP to a LAN IP is not a secure context — `navigator.mediaDevices` is undefined.
+- Auto-inject sets both `DYLD_INSERT_LIBRARIES` and `__XPC_DYLD_INSERT_LIBRARIES` so ExtensionKit **WebContent**/GPU load the guest (same pattern as SimCam). After Allow, the `<video>` should show the FauxCam feed.
+- Networking / Safe Browsing never load capture (keeps page loads healthy).
+
+Details: `docs/superpowers/specs/2026-07-22-safari-getusermedia.md`, `soft-memory/2026-07-22-safari-getusermedia.md`.
+
 ### `faux` CLI
 
 ```
