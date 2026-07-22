@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FauxCam getUserMedia QR probe</title>
+  <style>
+    body { font-family: -apple-system, sans-serif; margin: 16px; background: #111; color: #eee; }
+    video, canvas { width: 100%; max-width: 480px; background: #000; aspect-ratio: 3/4; object-fit: contain; display: block; }
+    #log { white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; margin-top: 12px; }
+    button { font-size: 16px; padding: 10px 16px; margin: 8px 8px 8px 0; }
+  </style>
+</head>
+<body>
+  <h1>FauxCam QR via getUserMedia</h1>
+  <p>Set FauxCam source to <strong>QR</strong>, open this page over HTTPS, then Start.</p>
+  <video id="preview" playsinline autoplay muted></video>
+  <canvas id="snap" hidden></canvas>
+  <div>
+    <button id="start">Start camera</button>
+    <button id="stop">Stop</button>
+  </div>
+  <div id="log"></div>
+  <script>
+    const logEl = document.getElementById('log');
+    const video = document.getElementById('preview');
+    const canvas = document.getElementById('snap');
+    const ctx = canvas.getContext('2d');
+    let stream = null;
+    let timer = null;
+    function log(line) {
+      logEl.textContent += line + '\n';
+      console.log(line);
+    }
+    async function decodeFrame() {
+      if (!stream || video.videoWidth === 0) return;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      ctx.drawImage(video, 0, 0);
+      if ('BarcodeDetector' in window) {
+        try {
+          const detector = new BarcodeDetector({ formats: ['qr_code'] });
+          const codes = await detector.detect(canvas);
+          if (codes.length) {
+            log('BarcodeDetector: ' + codes.map(c => c.rawValue).join(' | '));
+            return;
+          }
+        } catch (err) {
+          log('BarcodeDetector error: ' + err.message);
+        }
+      } else {
+        log('BarcodeDetector unavailable — visual QR check only');
+        clearInterval(timer);
+        timer = null;
+      }
+    }
+    async function start() {
+      try {
+        if (stream) return;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          log('ERROR: mediaDevices missing — use HTTPS fixture server');
+          return;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+        video.srcObject = stream;
+        log('stream started');
+        timer = setInterval(decodeFrame, 500);
+      } catch (err) {
+        log('ERROR: ' + err.name + ' ' + err.message);
+      }
+    }
+    function stop() {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+        video.srcObject = null;
+        log('stopped');
+      }
+    }
+    document.getElementById('start').onclick = start;
+    document.getElementById('stop').onclick = stop;
+    log('ready — auto-starting');
+    start();
+  </script>
+</body>
+</html>

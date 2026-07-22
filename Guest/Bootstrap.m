@@ -14,22 +14,19 @@ static os_log_t faux_guest_log(void) {
     return log;
 }
 
-// Each install is success-gated and a no-op once done, so running it on every image load is cheap.
 static void faux_install_all(void) {
     FauxInstallCameraDiscovery();
     FauxInstallCaptureSession();
     FauxInstallImagePickerCamera();
 }
 
-// Fires for every already-loaded image and every future dlopen. Frameworks loaded lazily by
-// Flutter/Unity/React Native (AVFoundation, UIKit) thus get hooked the moment they appear.
 static void faux_image_added(const struct mach_header *mh, intptr_t slide) {
     faux_install_all();
 }
 
 __attribute__((constructor))
 static void faux_guest_bootstrap(void) {
-    os_log(faux_guest_log(), "FauxCam guest alive pid=%d (wire v%d)", getpid(), FAUX_PROTO_VERSION);
+    os_log(faux_guest_log(), "FauxCam capture alive pid=%d (wire v%d)", getpid(), FAUX_PROTO_VERSION);
     faux_install_all();
     _dyld_register_func_for_add_image(faux_image_added);
 }

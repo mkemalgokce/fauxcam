@@ -99,6 +99,7 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp "$BINARY" "$STAGE/Contents/MacOS/FauxCam"
 cp "$ROOT/dist/libFaux.dylib" "$STAGE/Contents/Resources/libFaux.dylib"
+cp "$ROOT/dist/libFauxCapture.dylib" "$STAGE/Contents/Resources/libFauxCapture.dylib"
 cp "$ROOT/dist/FauxCam.icns" "$STAGE/Contents/Resources/FauxCam.icns"
 # Brand art (faux_logo + menubar glyph). Copy the PNGs DIRECTLY into Contents/Resources so the app
 # loads them via Bundle.main (Brand resolves there first) — robust to how the building toolchain
@@ -139,6 +140,7 @@ ENT
 echo "==> Code-signing with identity: $IDENTITY"
 xattr -cr "$STAGE"
 codesign --force --options runtime --sign "$IDENTITY" "$STAGE/Contents/Resources/libFaux.dylib"
+codesign --force --options runtime --sign "$IDENTITY" "$STAGE/Contents/Resources/libFauxCapture.dylib"
 codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 codesign -d --entitlements - "$STAGE" 2>&1 | grep -q "device.camera" || { echo "ERROR: camera entitlement missing"; exit 1; }
